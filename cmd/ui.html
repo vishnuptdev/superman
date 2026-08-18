@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>superman</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#252a34; --ink:#e6e8ec;
+    --dim:#8b93a1; --acc:#5b9dff; --ok:#4ec9a0; --bad:#ff6b6b; --warn:#f0b429;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:14px/1.5 "Segoe UI",system-ui,sans-serif}
+  header{padding:14px 20px;border-bottom:1px solid var(--line);
+         display:flex;align-items:center;gap:14px}
+  header h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px}
+  .pill{font-size:11px;padding:3px 9px;border-radius:99px;border:1px solid var(--line);color:var(--dim)}
+  .pill.on{color:var(--ok);border-color:#1f3f36}
+  .pill.off{color:var(--bad);border-color:#3f2222}
+  main{max-width:1000px;margin:0 auto;padding:22px 20px 60px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+        padding:18px;margin-bottom:16px}
+  label{display:block;font-size:12px;color:var(--dim);margin-bottom:6px}
+  input,textarea,select{width:100%;background:#0d0f14;border:1px solid var(--line);
+        color:var(--ink);border-radius:7px;padding:10px 12px;font-size:14px;
+        font-family:inherit}
+  textarea{min-height:88px;resize:vertical}
+  input:focus,textarea:focus,select:focus{outline:none;border-color:var(--acc)}
+  .row{display:flex;gap:12px}.row>*{flex:1}
+  button{background:var(--acc);color:#04101f;border:0;border-radius:7px;
+         padding:11px 20px;font-size:14px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:500}
+  button.danger{background:transparent;color:var(--bad);border:1px solid #3f2222;font-weight:500}
+  .mt{margin-top:14px}
+  .log{background:#0a0c10;border:1px solid var(--line);border-radius:7px;padding:12px;
+       font:12px/1.65 Consolas,monospace;max-height:260px;overflow:auto;color:#a9b2c0;
+       white-space:pre-wrap}
+  .file{border:1px solid var(--line);border-radius:8px;margin-bottom:10px;overflow:hidden}
+  .file h3{margin:0;padding:10px 12px;font-size:13px;background:#12151b;
+           display:flex;align-items:center;gap:10px;font-weight:600}
+  .file h3 .tag{font-size:10px;color:var(--dim);font-weight:400}
+  pre{margin:0;padding:12px;font:12px/1.55 Consolas,monospace;overflow:auto;
+      max-height:340px;background:#0a0c10}
+  .add{color:var(--ok)} .del{color:var(--bad)} .ctx{color:#5c6474}
+  .hint{font-size:12px;color:var(--dim);margin-top:8px}
+  .state{font-size:13px;color:var(--warn);margin-bottom:10px}
+  .cost{font-size:12px;color:var(--dim);margin-top:10px}
+  .hide{display:none}
+  .spin{display:inline-block;width:11px;height:11px;border:2px solid var(--line);
+        border-top-color:var(--acc);border-radius:50%;animation:s .8s linear infinite;
+        vertical-align:-1px;margin-right:6px}
+  @keyframes s{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>superman</h1>
+  <span id="workerPill" class="pill">local model: checking…</span>
+  <span class="pill" id="costPill">$0.0000</span>
+</header>
+
+<main>
+
+  <div class="card" id="form">
+    <label>Project folder</label>
+    <input id="project" placeholder="C:\code\my-project" spellcheck="false">
+    <div class="hint">Paste the full path. Recent folders are remembered.</div>
+
+    <div class="mt">
+      <label>What do you want done?</label>
+      <textarea id="request" spellcheck="false"
+        placeholder="add retry with exponential backoff to the webhook handler"></textarea>
+    </div>
+
+    <div class="row mt">
+      <div>
+        <label>Main AI (the guide)</label>
+        <select id="provider"></select>
+      </div>
+      <div style="flex:0 0 190px;display:flex;align-items:flex-end">
+        <button id="go" style="width:100%">Start</button>
+      </div>
+    </div>
+    <div class="hint">
+      The guide plans and checks. Your local model writes all the code, free.
+    </div>
+  </div>
+
+  <div class="card hide" id="running">
+    <div class="state" id="stateLine"></div>
+    <div class="log" id="log"></div>
+    <div class="cost" id="cost"></div>
+  </div>
+
+  <div class="card hide" id="question">
+    <div class="state">The guide needs to know something</div>
+    <div id="questionText" style="margin-bottom:12px"></div>
+    <button class="ghost" onclick="reset()">Start over with more detail</button>
+  </div>
+
+  <div class="card hide" id="review">
+    <div class="state">Review the changes — nothing has been written yet</div>
+    <div id="summary" style="margin-bottom:14px"></div>
+    <div id="diffs"></div>
+    <div class="row mt">
+      <button id="approve">Apply these changes</button>
+      <button class="danger" id="reject" style="flex:0 0 160px">Discard</button>
+    </div>
+    <div class="hint">
+      Applying runs your project's build and tests. If they fail, the local
+      model fixes it for free, then the guide confirms the work matches what
+      it asked for.
+    </div>
+  </div>
+
+</main>
+
+<script>
+let taskId = null, poller = null;
+
+const $ = id => document.getElementById(id);
+
+// ---- boot ----------------------------------------------------------------
+(async function init(){
+  const saved = localStorage.getItem('project');
+  if (saved) $('project').value = saved;
+
+  try {
+    const ps = await (await fetch('/api/providers')).json();
+    const sel = $('provider');
+    const ready = ps.filter(p => p.ready);
+    if (!ready.length) {
+      sel.innerHTML = '<option>no API key configured</option>';
+      $('go').disabled = true;
+    } else {
+      sel.innerHTML = ready.map(p =>
+        `<option value="${p.name}">${p.name} — ${p.model}</option>`).join('');
+      const last = localStorage.getItem('provider');
+      if (last) sel.value = last;
+    }
+  } catch(e){}
+
+  try {
+    const s = await (await fetch('/api/status')).json();
+    const pill = $('workerPill');
+    pill.textContent = 'local model: ' + s.worker_model + (s.worker_ready ? '' : ' (not running)');
+    pill.className = 'pill ' + (s.worker_ready ? 'on' : 'off');
+  } catch(e){}
+})();
+
+// ---- start ---------------------------------------------------------------
+$('go').onclick = async () => {
+  const project = $('project').value.trim();
+  const request = $('request').value.trim();
+  if (!project || !request) { alert('Folder and task are both required.'); return; }
+
+  localStorage.setItem('project', project);
+  localStorage.setItem('provider', $('provider').value);
+
+  $('go').disabled = true;
+  $('go').innerHTML = '<span class="spin"></span>Working';
+
+  try {
+    const r = await fetch('/api/start', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({project, request, provider: $('provider').value})
+    });
+    if (!r.ok) throw new Error(await r.text());
+    taskId = (await r.json()).id;
+    $('running').classList.remove('hide');
+    poller = setInterval(poll, 900);
+  } catch(e) {
+    alert(e.message);
+    $('go').disabled = false;
+    $('go').textContent = 'Start';
+  }
+};
+
+// ---- poll ----------------------------------------------------------------
+async function poll(){
+  if (!taskId) return;
+  const t = await (await fetch('/api/task?id='+taskId)).json();
+
+  $('log').textContent = t.log.join('\n');
+  $('log').scrollTop = 1e9;
+  $('cost').textContent = `guide: ${t.guide_in} in / ${t.guide_out} out — $${t.cost_usd.toFixed(4)}` +
+                          (t.provider ? ` via ${t.provider}` : '');
+  $('costPill').textContent = '$' + t.cost_usd.toFixed(4);
+
+  const label = {
+    planning:'Guide is reading the project and writing instructions…',
+    working:'Local model is writing code — this is the slow part',
+    awaiting_approval:'Waiting for you',
+    verifying:'Running your tests, then the guide checks the work',
+    done:'Done', failed:'Failed', needs_answer:'Needs your input'
+  };
+  $('stateLine').innerHTML = (t.state==='done'||t.state==='failed'?'':'<span class="spin"></span>')
+                             + (label[t.state]||t.state);
+
+  if (t.state === 'needs_answer') {
+    stop(); $('questionText').textContent = t.question;
+    $('question').classList.remove('hide');
+  }
+  if (t.state === 'awaiting_approval') {
+    stop(); showReview(t);
+  }
+  if (t.state === 'done') {
+    stop(); $('stateLine').textContent = 'Done — ' + (t.summary||'');
+    $('go').disabled = false; $('go').textContent = 'Start';
+  }
+  if (t.state === 'failed') {
+    stop(); $('stateLine').innerHTML = '<span style="color:var(--bad)">Failed: '+
+      (t.error||'unknown')+'</span>';
+    $('go').disabled = false; $('go').textContent = 'Start';
+  }
+}
+function stop(){ clearInterval(poller); poller = null; }
+
+// ---- review --------------------------------------------------------------
+function showReview(t){
+  $('summary').textContent = t.summary || '';
+  $('diffs').innerHTML = t.changes.map(c => `
+    <div class="file">
+      <h3>${esc(c.file)}<span class="tag">${c.action}</span></h3>
+      <pre>${colour(c.diff)}</pre>
+    </div>`).join('');
+  $('review').classList.remove('hide');
+
+  $('approve').onclick = async () => {
+    $('approve').disabled = true;
+    $('approve').innerHTML = '<span class="spin"></span>Applying';
+    await fetch('/api/approve', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({id: taskId, files: t.changes.map(c=>c.file)})
+    });
+    $('review').classList.add('hide');
+    $('approve').disabled = false; $('approve').textContent = 'Apply these changes';
+    poller = setInterval(poll, 900);
+  };
+  $('reject').onclick = async () => {
+    await fetch('/api/reject', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({id: taskId})
+    });
+    reset();
+  };
+}
+
+function reset(){
+  stop(); taskId = null;
+  ['running','review','question'].forEach(i=>$(i).classList.add('hide'));
+  $('go').disabled = false; $('go').textContent = 'Start';
+}
+
+const esc = s => (s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+function colour(d){
+  return esc(d).split('\n').map(l => {
+    if (l.startsWith('+')) return `<span class="add">${l}</span>`;
+    if (l.startsWith('-')) return `<span class="del">${l}</span>`;
+    return `<span class="ctx">${l}</span>`;
+  }).join('\n');
+}
+</script>
+</body>
+</html>

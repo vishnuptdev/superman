@@ -1,0 +1,31 @@
+{
+  "name": "superman",
+  "displayName": "superman",
+  "description": "Local model writes the code, your main AI guides it",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "superman.do", "title": "superman: Do something in this project" },
+      { "command": "superman.open", "title": "superman: Open the app" }
+    ],
+    "keybindings": [
+      { "command": "superman.do", "key": "ctrl+alt+a" }
+    ],
+    "configuration": {
+      "title": "superman",
+      "properties": {
+        "superman.engineUrl": {
+          "type": "string",
+          "default": "http://localhost:7717",
+          "description": "Where the ai engine is running"
+        }
+      }
+    }
+  },
+  "scripts": { "compile": "tsc -p ." },
+  "devDependencies": { "@types/vscode": "^1.85.0", "typescript": "^5.4.0" }
+}

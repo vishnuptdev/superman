@@ -1,0 +1,13 @@
+ai-config.json
+dist/
+dist/superman.json
+node_modules/
+out/
+
+# API keys / runtime config - never commit these
+superman.json
+superman-spend.json
+.ai/
+
+# Claude Code local settings and session state
+.claude/
