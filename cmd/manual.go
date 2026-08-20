@@ -203,10 +203,10 @@ func cmdPlan(args []string) {
 		fmt.Println("Faster:  superman plan --file path/to/file.py \"...\"")
 	}
 	fmt.Println()
-	fmt.Println("Prompt written to .ai\\prompt.txt (and copied to your clipboard).")
+	fmt.Println("Prompt written to .ai/prompt.txt (and copied to your clipboard).")
 	fmt.Println()
 	fmt.Println("  1. Paste it into Claude Code (or any chat AI you already pay for)")
-	fmt.Println("  2. Save its JSON reply to:  .ai\\plan.json")
+	fmt.Println("  2. Save its JSON reply to:  .ai/plan.json")
 	fmt.Println("  3. Run:  superman run")
 	fmt.Println()
 	fmt.Printf("Prompt size: roughly %d tokens.\n", len(b.String())/4)
@@ -231,7 +231,7 @@ func cmdRun(args []string) {
 	planPath := filepath.Join(root, ".ai", "plan.json")
 	raw, err := os.ReadFile(planPath)
 	if err != nil {
-		fmt.Println("No plan found at .ai\\plan.json")
+		fmt.Println("No plan found at", planPath)
 		fmt.Println("Run `superman plan \"...\"` first, paste the prompt into your AI,")
 		fmt.Println("then save its reply to that file.")
 		os.Exit(1)
@@ -484,7 +484,7 @@ func cmdRun(args []string) {
 			os.Exit(1)
 		}
 	}
-	fmt.Println("applied - backups in .ai\\backup")
+	fmt.Println("applied - backups in .ai/backup")
 
 	// Local checks and free retries. No API involved.
 	//
@@ -525,7 +525,7 @@ func cmdRun(args []string) {
 				fmt.Printf("     %s\n", r.Label)
 			}
 			if attempt == cfg.MaxLocalRetries {
-				fmt.Println("   still failing. Changes are applied; backups in .ai\\backup")
+				fmt.Println("   still failing. Changes are applied; backups in .ai/backup")
 				fmt.Println(failureTextOf(newFails))
 				break
 			}
@@ -577,7 +577,7 @@ func cmdReview(args []string) {
 	os.WriteFile(filepath.Join(root, ".ai", "review-prompt.txt"), []byte(out), 0o644)
 	copyToClipboard(out)
 
-	fmt.Println("Review prompt written to .ai\\review-prompt.txt (and copied to clipboard).")
+	fmt.Println("Review prompt written to .ai/review-prompt.txt (and copied to clipboard).")
 	fmt.Printf("Roughly %d tokens - paste it into your AI.\n", len(out)/4)
 }
 
@@ -656,7 +656,7 @@ func cmdMore(args []string) {
 	}
 	fmt.Println()
 	fmt.Println("Updated prompt copied to your clipboard.")
-	fmt.Println("Paste it back into your AI, save the new JSON to .ai\\plan.json,")
+	fmt.Println("Paste it back into your AI, save the new JSON to .ai/plan.json,")
 	fmt.Println("then run:  superman run")
 	fmt.Printf("\nPrompt size: roughly %d tokens.\n", len(b.String())/4)
 }
@@ -728,7 +728,7 @@ func cmdUndo(args []string) {
 	dir := filepath.Join(root, ".ai", "backup")
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) == 0 {
-		fmt.Println("No backups found in .ai\\backup")
+		fmt.Println("No backups found in", dir)
 		return
 	}
 
@@ -900,14 +900,15 @@ func cmdEdit(args []string) {
 	}
 	fmt.Printf("\nPrompt copied to clipboard (~%d tokens).\n\n", len(b.String())/4)
 	fmt.Println("  1. Paste into Claude Code")
-	fmt.Println("  2. Save its reply to:  .ai\\edits.txt")
+	fmt.Println("  2. Save its reply to:  .ai/edits.txt")
 	fmt.Println("  3. Run:  superman edit --apply")
 }
 
 func applyEditsFile(root string, yes bool) {
-	raw, err := os.ReadFile(filepath.Join(root, ".ai", "edits.txt"))
+	editsPath := filepath.Join(root, ".ai", "edits.txt")
+	raw, err := os.ReadFile(editsPath)
 	if err != nil {
-		fmt.Println("No .ai\\edits.txt found. Run `superman edit \"...\"` first.")
+		fmt.Println("No edits found at", editsPath+". Run `superman edit \"...\"` first.")
 		os.Exit(1)
 	}
 
@@ -977,7 +978,7 @@ func applyEditsFile(root string, yes bool) {
 			os.Exit(1)
 		}
 	}
-	fmt.Println("applied - backups in .ai\\backup  (undo with: superman undo)")
+	fmt.Println("applied - backups in .ai/backup  (undo with: superman undo)")
 
 	if len(cmds) > 0 {
 		fmt.Print("running your checks... ")
@@ -1158,7 +1159,7 @@ func cmdTell(args []string) {
 		fmt.Println("!", err)
 		os.Exit(1)
 	}
-	fmt.Println("applied - backup in .ai\\backup  (undo with: superman undo)")
+	fmt.Println("applied - backup in .ai/backup  (undo with: superman undo)")
 
 	if len(cmds) > 0 {
 		results := RunVerify(root, cmds)

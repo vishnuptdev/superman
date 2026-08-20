@@ -120,5 +120,6 @@
   "max_output_tokens": 1500,
   "local_tries": 3,
   "auto_escalate": false,
-  "keep_alive": "5m"
+  "keep_alive": "5m",
+  "repo_map_token_budget": 1000
 }

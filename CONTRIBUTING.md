@@ -8,7 +8,7 @@ dependencies, standard library only.
 ```
 git clone <this repo>
 cd superman
-go build -o dist/superman.exe ./cmd/
+go build -o dist/superman ./cmd/          # dist/superman.exe on Windows
 ```
 
 ## Test

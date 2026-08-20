@@ -100,7 +100,7 @@ YOU ARE THE GUIDE  (no guide API at all - cheapest mode)
 
 MANUAL MODE  (no API key - paste into Claude Code or any chat AI)
   superman plan "<task>"          Prompt for your AI. Save its JSON reply
-                                  to .ai\plan.json
+                                  to .ai/plan.json
   superman plan --file a.py "..."  ...when you already know the file
   superman more                   If your AI asked to see more files
   superman run                    LOCAL MODEL writes the code, your tests
@@ -162,7 +162,7 @@ Examples
   superman providers key groq gsk_...
   superman do "wrap jwt.decode in try/except and raise HTTPException(401)"
   superman undo
-  superman analyse "C:\docs\Q3-roadmap.pptx"
+  superman analyse /path/to/roadmap.pptx
 `)
 }
 
@@ -694,7 +694,7 @@ func cmdCheck(args []string) {
 		// a better one, say so - the quality difference on real edits is
 		// large, and a silent revert to 3b looks like the tool got worse.
 		if strings.Contains(cfg.WorkerModel, "3b") || strings.Contains(cfg.WorkerModel, "1.5b") {
-			if free := freeRAMGB(); free >= 8 {
+			if free, ok := freeRAMGB(); ok && free >= 8 {
 				fmt.Printf("                     You have %.1f GB free - qwen2.5-coder:7b is\n", free)
 				fmt.Println("                     noticeably better at real edits:")
 				fmt.Println("                       ollama pull qwen2.5-coder:7b")
@@ -756,8 +756,10 @@ func cmdCheck(args []string) {
 		fmt.Println(strings.Join(names, ", "))
 	}
 
-	if f := freeRAMGB(); f > 0 {
+	if f, ok := freeRAMGB(); ok {
 		fmt.Printf("free memory      ... %.1f GB\n", f)
+	} else {
+		fmt.Println("free memory      ... could not be determined on this OS")
 	}
 	warnIfTight(cfg)
 
@@ -887,7 +889,7 @@ func cmdStop(args []string) {
 }
 
 // warnIfTight compares the model size against free memory before a run.
-// Loading a model larger than free RAM makes Windows swap to disk, which does
+// Loading a model larger than free RAM makes the OS swap to disk, which does
 // not fail cleanly - it makes the whole machine unusable for minutes.
 func warnIfTight(cfg *Config) {
 	// Only relevant if a local model will actually be loaded. Warning about
@@ -901,19 +903,27 @@ func warnIfTight(cfg *Config) {
 	if !usesLocal {
 		return
 	}
-	free := freeRAMGB()
-	if free <= 0 {
-		return
-	}
 	need := modelSizeGB(cfg.WorkerModel)
 	if need <= 0 {
+		return
+	}
+	free, ok := freeRAMGB()
+	if !ok {
+		// A guard that cannot check must say so, not pass silently - a
+		// silent pass here looks identical to "plenty of RAM" right up
+		// until the machine locks up mid-task.
+		fmt.Println()
+		fmt.Printf("  NOTE: could not determine free RAM on this OS, so the %s\n", cfg.WorkerModel)
+		fmt.Println("  memory check was skipped. If the machine becomes unresponsive when")
+		fmt.Println("  it loads, that is disk swap - close other apps or use a smaller model.")
+		fmt.Println()
 		return
 	}
 	if float64(need)+2.0 > free {
 		fmt.Println()
 		fmt.Printf("  WARNING: %s needs about %.0f GB, you have %.1f GB free.\n",
 			cfg.WorkerModel, need, free)
-		fmt.Println("  Loading it will make Windows swap to disk and the machine will")
+		fmt.Println("  Loading it will make the OS swap to disk and the machine will")
 		fmt.Println("  become unresponsive. Close some apps, or switch to a smaller model:")
 		fmt.Println("      ollama pull qwen2.5-coder:1.5b")
 		fmt.Printf("  then:  superman providers   (or set worker_model in %s)\n", configPath())
@@ -1352,7 +1362,7 @@ func cmdGraph(args []string) {
 		}
 		fmt.Printf("indexed %d files, %d symbols in %.1fs\n",
 			g.Files, len(g.Symbols), time.Since(start).Seconds())
-		fmt.Println("written to .ai\\graph.json")
+		fmt.Println("written to", graphPath(root))
 		fmt.Println("\nask what a change affects:")
 		fmt.Println("  superman graph impact app/core/security.py")
 		fmt.Println("  superman graph impact verify_access_token")

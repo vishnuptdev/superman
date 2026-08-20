@@ -309,7 +309,7 @@ func cmdAnalyse(args []string) {
 	fs.Parse(args)
 
 	if fs.NArg() == 0 {
-		fmt.Println(`which document?  e.g.  superman analyse "C:\path\roadmap.pptx"`)
+		fmt.Println(`which document?  e.g.  superman analyse /path/to/roadmap.pptx`)
 		os.Exit(2)
 	}
 	docPath := fs.Arg(0)
@@ -400,7 +400,7 @@ func cmdAnalyse(args []string) {
 		}
 	}
 	fmt.Println()
-	fmt.Println("Prompt written to .ai\\analysis-prompt.txt (and copied to your clipboard).")
+	fmt.Println("Prompt written to .ai/analysis-prompt.txt (and copied to your clipboard).")
 	fmt.Printf("Roughly %d tokens.\n\n", len(b.String())/4)
 	fmt.Println("Paste it into Claude Code. You will get the full report back.")
 	fmt.Println("Then turn each item into a task:")
