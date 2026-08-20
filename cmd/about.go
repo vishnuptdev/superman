@@ -131,9 +131,8 @@ func cmdAbout(args []string) {
 	fmt.Println("   instruction. Cheap local or API workers do the writing.")
 	fmt.Println("   Your tests decide whether it was right.")
 	fmt.Println()
-	fmt.Printf("   %s fewer tokens on your paid model, because it never\n",
-		p.c(cYellow+cBold, "~78%"))
-	fmt.Println("   writes the code and never hunts for the file.")
+	fmt.Println("   Whether that's cheaper overall depends on your guide and worker -")
+	fmt.Println("   measure your own setup:  superman bench-compare")
 	fmt.Println()
 
 	if cfg, err := LoadConfig(); err == nil {
@@ -159,7 +158,6 @@ func cmdAbout(args []string) {
 	fmt.Println(p.c(cBlue, "   ────────────────────────────────────────────────────────"))
 	fmt.Println()
 	fmt.Println(p.c(cGrey, "   Standing on open source:"))
-	fmt.Println(p.c(cGrey, "     graphify   github.com/safishamsi/graphify   MIT"))
 	fmt.Println(p.c(cGrey, "     ollama     ollama.com"))
 	fmt.Println()
 }

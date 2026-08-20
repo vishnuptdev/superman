@@ -111,22 +111,12 @@ func cmdPlan(args []string) {
 
 	tmp := NewTask("plan", root, request)
 	var graph *Graph
-	usedGraphify := false
 
 	if *files == "" {
-		// Graphify first: it resolves intent, not filenames.
-		if HasGraphify(root) {
-			if fs := GraphifyFiles(root, request, 6); len(fs) > 0 {
-				candidates = fs
-				usedGraphify = true
-			}
-		}
-		if len(candidates) == 0 {
-			candidates = rm.Grep(extractTerms(request), 4)
-			graph = ensureGraph(tmp, rm)
-			if graph != nil {
-				candidates = expandByGraph(graph, extractTerms(request), candidates)
-			}
+		candidates = rm.Grep(extractTerms(request), 4)
+		graph = ensureGraph(tmp, rm)
+		if graph != nil {
+			candidates = expandByGraph(graph, extractTerms(request), candidates)
 		}
 	}
 
@@ -140,15 +130,7 @@ func cmdPlan(args []string) {
 
 	// Only the directories that matter, not every file in the repo.
 	fmt.Fprintf(&b, "PROJECT STRUCTURE:\n%s\n", rm.Summary(candidates))
-	if usedGraphify {
-		if ctx := GraphifyContext(root, request); ctx != "" {
-			b.WriteString("\nHOW THESE CONNECT (from the code graph):\n")
-			b.WriteString(ctx)
-			b.WriteString("If your change alters something a caller above relies on,\n" +
-				"include that caller as a step in the plan.\n")
-		}
-	}
-	if graph != nil && !usedGraphify {
+	if graph != nil {
 		if ctx := graph.ContextFor(candidates); ctx != "" {
 			b.WriteString("\nIMPACT - other files depend on these definitions:")
 			b.WriteString(ctx)
@@ -409,7 +391,14 @@ func cmdRun(args []string) {
 			// manual mode there is nothing to escalate to, so say so plainly.
 			if anyProviderReady(cfg) {
 				fmt.Println("   escalating this file to your main AI...")
-				after, err = guideWritesEdit(cfg, t, step, before)
+				var eusage Usage
+				after, eusage, err = guideWritesEdit(cfg, t, step, before)
+				t.Escalations = append(t.Escalations, EscalationEvent{
+					File: step.File, Offered: true, Taken: true,
+					Succeeded: err == nil,
+					InTokens:  eusage.In, OutTokens: eusage.Out,
+					CostUSD: (float64(eusage.In)*3 + float64(eusage.Out)*15) / 1_000_000,
+				})
 				if err != nil {
 					fmt.Printf("   ! main AI could not either: %v\n", err)
 					os.Exit(1)

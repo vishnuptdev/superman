@@ -194,11 +194,30 @@ type Task struct {
 	CostUSD  float64 `json:"cost_usd"`
 	Provider string  `json:"provider"`
 
-	Quiet        bool   `json:"-"` // manual mode prints its own status
-	graph        *Graph `json:"-"`
-	usedGraphify bool   `json:"-"`
+	// Escalations records every time the local worker failed and escalation
+	// to the guide was offered - whether it was taken, declined, or (if the
+	// guide also failed) attempted and unsuccessful. Callers that need to
+	// distinguish "worker succeeded" from "worker failed but escalation
+	// recovered it" from "worker failed and escalation was declined" read
+	// this instead of guessing from Log text.
+	Escalations []EscalationEvent `json:"escalations,omitempty"`
+
+	Quiet bool   `json:"-"` // manual mode prints its own status
+	graph *Graph `json:"-"`
 
 	mu *sync.Mutex
+}
+
+// EscalationEvent records one offer to hand a file to the guide after the
+// local worker exhausted its attempts.
+type EscalationEvent struct {
+	File      string `json:"file"`
+	Offered   bool   `json:"offered"`   // always true - kept explicit for JSON clarity
+	Taken     bool   `json:"taken"`     // false means declined (auto or interactive)
+	Succeeded bool   `json:"succeeded"` // only meaningful if Taken
+	InTokens  int    `json:"in_tokens"`
+	OutTokens int    `json:"out_tokens"`
+	CostUSD   float64 `json:"cost_usd"`
 }
 
 // NewTask builds a task with its lock initialised.
@@ -290,30 +309,12 @@ func Run(cfg *Config, t *Task) {
 	// Narrow candidates BEFORE showing anything to the guide. Sending a
 	// keyword-matched shortlist instead of the whole tree is most of the
 	// token saving on large projects.
-	// File discovery, best method first.
-	//
-	// Graphify walks a real AST graph, so it answers requests that name no
-	// file at all - "add rate limiting to the API" resolves through call and
-	// import edges rather than filename matching. That is the case keyword
-	// search is worst at, and it is most of what you actually ask for.
 	terms := extractTerms(t.Request)
-	var candidates []string
-
-	if HasGraphify(t.Project) {
-		if files := GraphifyFiles(t.Project, t.Request, 6); len(files) > 0 {
-			candidates = files
-			t.usedGraphify = true
-			t.logf("graphify found %d relevant file(s)", len(candidates))
-		}
+	candidates := rm.Grep(terms, 4)
+	if graph := ensureGraph(t, rm); graph != nil {
+		candidates = expandByGraph(graph, terms, candidates)
 	}
-
-	if len(candidates) == 0 {
-		candidates = rm.Grep(terms, 4)
-		if graph := ensureGraph(t, rm); graph != nil {
-			candidates = expandByGraph(graph, terms, candidates)
-		}
-		t.logf("candidate files: %d", len(candidates))
-	}
+	t.logf("candidate files: %d", len(candidates))
 
 	// --- guide call 1: plan -------------------------------------------------
 	plan, err := planWithGuide(cfg, t, rm, candidates)
@@ -398,6 +399,11 @@ func Run(cfg *Config, t *Task) {
 			if !askYesNo(cfg,
 				fmt.Sprintf("Use your main AI to write %s instead? "+
 					"(costs ~2-4k tokens)", step.File)) {
+				t.mu.Lock()
+				t.Escalations = append(t.Escalations, EscalationEvent{
+					File: step.File, Offered: true, Taken: false,
+				})
+				t.mu.Unlock()
 				t.fail("stopped at %s - local model could not do it and you "+
 					"declined to escalate.\n"+
 					"    Retry locally:  superman do \"...\"\n"+
@@ -406,7 +412,15 @@ func Run(cfg *Config, t *Task) {
 				return
 			}
 
-			escalated, eerr := guideWritesEdit(cfg, t, step, before)
+			escalated, eusage, eerr := guideWritesEdit(cfg, t, step, before)
+			t.mu.Lock()
+			t.Escalations = append(t.Escalations, EscalationEvent{
+				File: step.File, Offered: true, Taken: true,
+				Succeeded: eerr == nil,
+				InTokens:  eusage.In, OutTokens: eusage.Out,
+				CostUSD: (float64(eusage.In)*3 + float64(eusage.Out)*15) / 1_000_000,
+			})
+			t.mu.Unlock()
 			if eerr != nil {
 				t.fail("local model failed AND the main AI could not either.\n"+
 					"    local: %v\n    guide: %v", err, eerr)
@@ -495,6 +509,13 @@ func ApplyAndCheck(cfg *Config, t *Task, plan []Step) {
 		t.logf("applied %s (backup in .ai/backup)", c.File)
 	}
 
+	// verifyCleanly tracks whether the project's OWN build/test commands
+	// confirmed the change is good, which is what makes the guide's second
+	// call (verifyWithGuide, a real cost - see below) skippable. It starts
+	// false so "no commands detected" and "failed" both default to running
+	// the guide check; only an explicit clean pass sets it true.
+	verifyCleanly := false
+
 	if len(cmds) == 0 {
 		t.logf("no build/test command detected - skipping automatic checks")
 	} else {
@@ -504,6 +525,7 @@ func ApplyAndCheck(cfg *Config, t *Task, plan []Step) {
 
 			if AllOK(results) {
 				t.logf("all checks passed")
+				verifyCleanly = true
 				break
 			}
 
@@ -520,8 +542,12 @@ func ApplyAndCheck(cfg *Config, t *Task, plan []Step) {
 			t.logf("this change broke: %s", strings.Join(names, ", "))
 
 			if attempt == cfg.MaxLocalRetries {
-				t.fail("still failing after %d fix attempts. Changes are applied; "+
-					"roll back with:  superman undo", cfg.MaxLocalRetries)
+				if escalateAfterRetriesExhausted(cfg, t, plan, cmds, baseline, failureTextOf(newFails)) {
+					verifyCleanly = true
+					break
+				}
+				t.fail("still failing after %d fix attempts, and escalation did not fix it either. "+
+					"Changes are applied; roll back with:  superman undo", cfg.MaxLocalRetries)
 				return
 			}
 			t.logf("local model fixing (free)")
@@ -532,14 +558,36 @@ func ApplyAndCheck(cfg *Config, t *Task, plan []Step) {
 		}
 	}
 
-	// Diff only. Never the files. This is why it costs cents.
-	t.logf("guide checking the work")
-	if err := verifyWithGuide(cfg, t, plan); err != nil {
-		t.logf("guide check skipped: %v", err)
+	if shouldVerifyWithGuide(len(cmds) > 0, verifyCleanly) {
+		t.logf("guide checking the work")
+		if err := verifyWithGuide(cfg, t, plan); err != nil {
+			t.logf("guide check skipped: %v", err)
+		}
+	} else {
+		t.logf("skipping guide check - project's own build/test passed cleanly")
 	}
 
 	t.State = StateDone
 	t.logf("done - total guide cost $%.4f", t.CostUSD)
+}
+
+// shouldVerifyWithGuide decides whether ApplyAndCheck's second guide call
+// (a real cost - a few cents at frontier pricing, see the measured runs in
+// README.md) is worth making.
+//
+// Skip it when the project's own build/test already confirmed the change is
+// good: that is strictly stronger evidence than an opinion on a diff, since
+// it actually ran the code. Run it when there is no such confirmation -
+// either DetectVerify found no build/test command at all (hadVerifyCmds is
+// false, so nothing else vouches for the change), or commands were found
+// but did not pass cleanly (verifyCleanly is false: pre-existing breakage,
+// or a fix the local retry budget could not reach - both cases where a
+// second opinion is the only check left).
+func shouldVerifyWithGuide(hadVerifyCmds, verifyCleanly bool) bool {
+	if !hadVerifyCmds {
+		return true
+	}
+	return !verifyCleanly
 }
 
 // ---------------------------------------------------------------- steps
@@ -598,19 +646,9 @@ func planWithGuide(cfg *Config, t *Task, rm *RepoMap, candidates []string) (*Pla
 
 	fmt.Fprintf(&b, "PROJECT STRUCTURE:\n%s\n", rm.Summary(candidates))
 
-	// Real call edges from the AST graph, when available.
-	if t.usedGraphify {
-		if ctx := GraphifyContext(t.Project, t.Request); ctx != "" {
-			b.WriteString("\nHOW THESE CONNECT (from the code graph):\n")
-			b.WriteString(ctx)
-			b.WriteString("If your change alters a signature, return type, or behaviour that\n" +
-				"a caller above relies on, include that caller as a step in the plan.\n")
-		}
-	}
-
 	// Impact analysis. Without this the guide has no way to know that changing
 	// a signature breaks seven callers, and the plan silently omits them.
-	if g := t.graph; g != nil && !t.usedGraphify {
+	if g := t.graph; g != nil {
 		if ctx := g.ContextFor(candidates); ctx != "" {
 			b.WriteString("\nIMPACT - other files depend on these definitions:")
 			b.WriteString(ctx)
@@ -619,35 +657,46 @@ func planWithGuide(cfg *Config, t *Task, rm *RepoMap, candidates []string) (*Pla
 		}
 	}
 
-	// Outlines, not full files. One small file goes in full so the guide can
-	// see real conventions; everything else is declarations only. The guide
-	// asks via need_files if it genuinely needs more.
-	fmt.Fprintf(&b, "\nRELEVANT FILES (declarations only, with line numbers):\n")
-	full := 0
-	for i, c := range candidates {
-		if i >= 4 {
-			break
-		}
+	// One small candidate file goes in full so the guide can see real
+	// conventions (naming, error handling style, imports already present) -
+	// a repo map shows WHAT exists, not HOW this project writes code.
+	// Everything else is described by the ranked repo map below instead of
+	// an outline or more full text. The guide asks via need_files if it
+	// genuinely needs to see a file this did not include.
+	shownInFull := map[string]bool{}
+	for _, c := range candidates {
 		content, err := ReadFileRel(t.Project, c)
 		if err != nil {
 			continue
 		}
-		if full == 0 && len(content) < 4000 {
-			fmt.Fprintf(&b, "\n=== %s (full) ===\n%s\n", c, content)
-			full++
-			continue
+		if len(content) < 4000 {
+			fmt.Fprintf(&b, "\nONE FILE IN FULL, FOR CONVENTIONS:\n=== %s ===\n%s\n", c, content)
+			shownInFull[c] = true
+			break
 		}
-		out := Outline(c, content)
-		if out == "" {
-			continue
-		}
-		if lines := strings.Split(out, "\n"); len(lines) > 30 {
-			out = strings.Join(lines[:30], "\n") + "\n  ...[more declarations]\n"
-		}
-		fmt.Fprintf(&b, "\n=== %s ===\n%s", c, out)
 	}
 
-	out, usage, err := AskGuide(cfg, guidePlanSystem, b.String(), 4000)
+	// Ranked, token-budgeted repo map: PageRank over the whole project's
+	// symbol graph, filtered to this task's candidate files so the budget
+	// is spent describing what is actually relevant to the request, not
+	// globally popular code elsewhere. Definition lines only, never bodies.
+	if g := t.graph; g != nil {
+		var mapFiles []string
+		for _, c := range candidates {
+			if !shownInFull[c] {
+				mapFiles = append(mapFiles, c)
+			}
+		}
+		if len(mapFiles) > 0 {
+			ranked := RankSymbolsIn(g, mapFiles)
+			if repoMap := RenderRepoMap(ranked, cfg.RepoMapTokenBudget); repoMap != "" {
+				b.WriteString("\n")
+				b.WriteString(repoMap)
+			}
+		}
+	}
+
+	jsonOut, usage, err := AskGuideJSON(cfg, guidePlanSystem, b.String(), 4000)
 	if err != nil {
 		return nil, err
 	}
@@ -655,8 +704,8 @@ func planWithGuide(cfg *Config, t *Task, rm *RepoMap, candidates []string) (*Pla
 	t.logf("  guide: %s (%d in / %d out tokens)", usage.Provider, usage.In, usage.Out)
 
 	var p Plan
-	if err := json.Unmarshal([]byte(extractJSON(out)), &p); err != nil {
-		return nil, fmt.Errorf("guide returned unparseable JSON: %s", trunc(out, 200))
+	if err := json.Unmarshal([]byte(jsonOut), &p); err != nil {
+		return nil, fmt.Errorf("guide returned unparseable JSON: %s", trunc(jsonOut, 200))
 	}
 
 	// One follow-up if it needs files it wasn't given.
@@ -676,14 +725,14 @@ func planWithGuide(cfg *Config, t *Task, rm *RepoMap, candidates []string) (*Pla
 			}
 			fmt.Fprintf(&extra, "\n=== %s ===\n%s\n", f, c)
 		}
-		out, usage, err = AskGuide(cfg, guidePlanSystem, extra.String(), 4000)
+		jsonOut, usage, err = AskGuideJSON(cfg, guidePlanSystem, extra.String(), 4000)
 		if err != nil {
 			return nil, err
 		}
 		t.recordUsage(usage)
 		t.logf("  guide: %s (%d in / %d out tokens)", usage.Provider, usage.In, usage.Out)
-		if err := json.Unmarshal([]byte(extractJSON(out)), &p); err != nil {
-			return nil, fmt.Errorf("guide returned unparseable JSON on retry")
+		if err := json.Unmarshal([]byte(jsonOut), &p); err != nil {
+			return nil, fmt.Errorf("guide returned unparseable JSON on retry: %s", trunc(jsonOut, 200))
 		}
 	}
 	return &p, nil
@@ -925,6 +974,95 @@ func localFix(cfg *Config, t *Task, failures string) error {
 	return nil
 }
 
+// escalateAfterRetriesExhausted is the second place escalation can trigger,
+// alongside workOnFile's escalation when the worker fails to produce an edit
+// at all. This one covers a different failure: the worker DID produce an
+// edit and it applied cleanly, but the project's own build/test still fails
+// after MaxLocalRetries free local-fix attempts. Before this existed, that
+// path went straight to t.fail with no escalation ever offered - a gap that
+// showed up as a real, avoidable FAIL in bench-compare (add-struct-field)
+// where the baseline run's worker output happened to need this exact
+// recovery. Same policy as the other escalation site: askYesNo, so
+// -escalate/auto_escalate governs both consistently.
+//
+// Returns true if escalation was taken and the checks pass afterward -
+// callers should treat that as verifyCleanly and continue rather than fail.
+func escalateAfterRetriesExhausted(cfg *Config, t *Task, plan []Step, cmds []VerifyCmd, baseline []VerifyResult, failures string) bool {
+	if !askYesNo(cfg, fmt.Sprintf(
+		"Local fixes did not resolve the failures after %d attempts. "+
+			"Use your main AI instead? (costs ~2-4k tokens)", cfg.MaxLocalRetries)) {
+		t.mu.Lock()
+		t.Escalations = append(t.Escalations, EscalationEvent{
+			File: "(verify)", Offered: true, Taken: false,
+		})
+		t.mu.Unlock()
+		return false
+	}
+
+	stepFor := func(file string) Step {
+		for _, s := range plan {
+			if s.File == file {
+				return s
+			}
+		}
+		return Step{File: file, Instruction: "Fix the build/test failures below."}
+	}
+
+	fixedAny := false
+	for i := range t.Changes {
+		c := &t.Changes[i]
+		if !c.Approved {
+			continue
+		}
+		cur, err := ReadFileRel(t.Project, c.File)
+		if err != nil {
+			continue
+		}
+		step := stepFor(c.File)
+		step.Instruction = fmt.Sprintf(
+			"The build or tests failed after your change.\n\nERRORS:\n%s\n\n"+
+				"Fix ONLY what is needed to make this pass, keeping the original "+
+				"intent (%s).", failures, step.Instruction)
+
+		fixed, usage, err := guideWritesEdit(cfg, t, step, cur)
+		t.mu.Lock()
+		t.Escalations = append(t.Escalations, EscalationEvent{
+			File: c.File, Offered: true, Taken: true,
+			Succeeded: err == nil,
+			InTokens:  usage.In, OutTokens: usage.Out,
+			CostUSD: (float64(usage.In)*3 + float64(usage.Out)*15) / 1_000_000,
+		})
+		t.mu.Unlock()
+		if err != nil {
+			t.logf("  guide could not fix %s: %v", c.File, trunc(err.Error(), 100))
+			continue
+		}
+		if err := WriteFileRel(t.Project, c.File, fixed); err != nil {
+			t.logf("  could not write guide's fix to %s: %v", c.File, err)
+			continue
+		}
+		c.After = fixed
+		c.Diff = makeDiff(c.File, c.Before, fixed)
+		t.logf("  guide fixed %s", c.File)
+		fixedAny = true
+	}
+	if !fixedAny {
+		return false
+	}
+
+	t.logf("running checks (after escalation)")
+	results := RunVerify(t.Project, cmds)
+	if AllOK(results) {
+		t.logf("all checks passed")
+		return true
+	}
+	if len(onlyNewFailures(baseline, results)) == 0 {
+		t.logf("checks fail, but they failed before this change too - not caused by this edit")
+		return true
+	}
+	return false
+}
+
 func verifyWithGuide(cfg *Config, t *Task, plan []Step) error {
 	var b strings.Builder
 	b.WriteString("INSTRUCTIONS YOU GAVE:\n")
@@ -946,7 +1084,7 @@ func verifyWithGuide(cfg *Config, t *Task, plan []Step) error {
 		return nil
 	}
 
-	out, usage, err := AskGuide(cfg, guideVerifySystem, b.String(), 1500)
+	jsonOut, usage, err := AskGuideJSON(cfg, guideVerifySystem, b.String(), 1500)
 	if err != nil {
 		return err
 	}
@@ -954,8 +1092,8 @@ func verifyWithGuide(cfg *Config, t *Task, plan []Step) error {
 	t.logf("  guide: %s (%d in / %d out tokens)", usage.Provider, usage.In, usage.Out)
 
 	var vr VerifyReport
-	if err := json.Unmarshal([]byte(extractJSON(out)), &vr); err != nil {
-		return fmt.Errorf("unparseable verify response")
+	if err := json.Unmarshal([]byte(jsonOut), &vr); err != nil {
+		return fmt.Errorf("unparseable verify response: %s", trunc(jsonOut, 200))
 	}
 	if vr.OK {
 		t.logf("guide: work matches the instructions")
@@ -1049,7 +1187,17 @@ func extractTerms(req string) []string {
 	seen := map[string]bool{}
 	for _, w := range wordRe.FindAllString(req, -1) {
 		l := strings.ToLower(w)
-		if stopWords[l] || seen[l] {
+		// A capitalized word - Add, User, Sum - reads as an identifier
+		// reference even when its lowercase form is a stop word. "Add a
+		// helper" is noise, but "after the existing Add function" is
+		// naming a real symbol, and stripping it can leave GrepScored with
+		// nothing to match on at all when every other word in the request
+		// is generic (types, connectives) rather than project-specific.
+		isCapitalized := w != l && w[:1] == strings.ToUpper(w[:1])
+		if stopWords[l] && !isCapitalized {
+			continue
+		}
+		if seen[l] {
 			continue
 		}
 		seen[l] = true
@@ -1515,7 +1663,12 @@ func oneLine(s string) string {
 // This is the safety net that stops a weak local model becoming a dead end.
 // It sends one file and one instruction - a few thousand tokens - and only
 // when the free attempts have already failed.
-func guideWritesEdit(cfg *Config, t *Task, step Step, before string) (string, error) {
+//
+// Returns the exact Usage of its one guide call alongside the result, so
+// callers that need to attribute escalation cost separately from plan/verify
+// cost (Run's EscalationEvent bookkeeping) don't have to snapshot totals
+// before and after and subtract - the number is already known here.
+func guideWritesEdit(cfg *Config, t *Task, step Step, before string) (string, Usage, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "TASK:\n%s\n\n", step.Instruction)
 	if len(step.MustHave) > 0 {
@@ -1529,7 +1682,7 @@ func guideWritesEdit(cfg *Config, t *Task, step Step, before string) (string, er
 
 	out, usage, err := AskGuide(cfg, workerSystem, b.String(), 4000)
 	if err != nil {
-		return "", err
+		return "", Usage{}, err
 	}
 	t.recordUsage(usage)
 	t.logf("  guide: %s (%d in / %d out tokens)", usage.Provider, usage.In, usage.Out)
@@ -1542,15 +1695,15 @@ func guideWritesEdit(cfg *Config, t *Task, step Step, before string) (string, er
 	}
 	if err != nil {
 		if whole, ok := looksLikeWholeFile(stripFences(out), before); ok {
-			return whole, nil
+			return whole, usage, nil
 		}
-		return "", fmt.Errorf("could not apply the guide's edit: %w", err)
+		return "", usage, fmt.Errorf("could not apply the guide's edit: %w", err)
 	}
 	if serr := CheckSyntax(step.File, result); serr != nil {
-		return "", fmt.Errorf("the guide's edit produced invalid code: %v", serr)
+		return "", usage, fmt.Errorf("the guide's edit produced invalid code: %v", serr)
 	}
 	t.logf("  applied %d edit block(s) from the guide", applied)
-	return result, nil
+	return result, usage, nil
 }
 
 // LocalAttempts is how many times the local model may try one file before
@@ -1577,24 +1730,49 @@ func askYesNo(cfg *Config, question string) bool {
 	return strings.EqualFold(strings.TrimSpace(ans), "y")
 }
 
-// extractJSON pulls the first complete JSON object out of a reply.
+// extractJSON pulls a complete JSON object out of a reply.
 //
 // Models routinely wrap JSON in prose and markdown fences despite being told
 // not to - "Here is the instruction:" followed by ```json. Refusing those
-// replies fails the whole task over presentation, so find the object instead:
-// scan for the first '{' and match braces, ignoring braces inside strings.
+// replies fails the whole task over presentation, so find the object instead.
+//
+// A reply that free-forms an answer (ignoring the "JSON only" instruction
+// entirely) can still contain an unrelated '{' - a code snippet, a struct
+// literal - before any real JSON object. Taking the first brace blindly
+// extracts that instead and fails to parse for a confusing reason. So this
+// tries every top-level '{' in turn, extracting the balanced span from each
+// and returning the first one that is actually valid JSON; if none of them
+// are, it falls back to the original first-brace span so the caller's error
+// message still shows the most plausible candidate rather than nothing.
 func extractJSON(s string) string {
 	s = thinkRe.ReplaceAllString(s, "")
 
-	start := strings.IndexByte(s, '{')
-	if start < 0 {
+	spans := balancedBraceSpans(s)
+	if len(spans) == 0 {
 		return strings.TrimSpace(s)
 	}
+	for _, span := range spans {
+		if json.Valid([]byte(span)) {
+			return span
+		}
+	}
+	// Nothing validated - hand back the first candidate so the error names
+	// the most plausible problem rather than an arbitrary one.
+	return spans[0]
+}
 
-	depth := 0
+// balancedBraceSpans returns every top-level {...} substring of s, in the
+// order their opening brace appears, ignoring braces inside quoted strings.
+// "Top-level" means it does not also return the nested objects inside an
+// already-returned span - each span is a complete, self-contained candidate.
+func balancedBraceSpans(s string) []string {
+	var spans []string
 	inStr := false
 	escaped := false
-	for i := start; i < len(s); i++ {
+	depth := 0
+	start := -1
+
+	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case escaped:
@@ -1606,16 +1784,26 @@ func extractJSON(s string) string {
 		case inStr:
 			// braces inside strings are not structure
 		case c == '{':
+			if depth == 0 {
+				start = i
+			}
 			depth++
 		case c == '}':
-			depth--
-			if depth == 0 {
-				return s[start : i+1]
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					spans = append(spans, s[start:i+1])
+					start = -1
+				}
 			}
 		}
 	}
-	// Unbalanced - hand back what we have so the error names the real problem.
-	return strings.TrimSpace(s[start:])
+	// An unterminated final object (truncated reply) is still worth trying -
+	// include it so a caller can at least see how far the JSON got.
+	if depth > 0 && start >= 0 {
+		spans = append(spans, strings.TrimSpace(s[start:]))
+	}
+	return spans
 }
 
 // stepsAlreadySatisfied reports whether every step's required strings are

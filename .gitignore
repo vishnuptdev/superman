@@ -1,13 +1,35 @@
 ai-config.json
 dist/
 dist/superman.json
+dist/superman.exe
+dist/superman
 node_modules/
 out/
 
-# API keys / runtime config - never commit these
+# API keys / runtime config - never commit these, wherever they end up
 superman.json
 superman-spend.json
+**/superman.json
+**/superman-spend.json
 .ai/
 
-# Claude Code local settings and session state
+# Claude Code / Qwen Code local settings and session state
 .claude/
+.qwen/
+
+# Go build artifacts - a stray `go build ./...` at the repo root produces a
+# binary named after the last path segment (cmd.exe on Windows); never track
+# a compiled binary regardless of where or how it was produced.
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+/superman
+/cmd.exe
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

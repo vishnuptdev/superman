@@ -198,24 +198,92 @@ func LoadConfig(path string) ([]byte, error) {
 	}
 }
 
+// outcome classifies exactly what happened on a routed-path run, since
+// "pass" or "fail" alone conflates four situations that mean very different
+// things for the cost/reliability comparison:
+//
+//   - the worker did the whole job itself, no escalation needed
+//   - the worker failed, escalation to the guide was offered AND recovered it
+//   - the worker failed, escalation was offered but declined (per the run's
+//     escalation policy) - the task fails, but not because escalation itself
+//     failed
+//   - the worker failed, escalation was taken but the guide could not do it
+//     either
+//   - something in the harness itself broke (couldn't set up the sample
+//     repo, couldn't read a file back, etc.) - not a statement about the
+//     tool's routing logic at all
+//
+// The direct path only ever produces workerOK, harnessFailed, or a plain
+// guide-call failure (reported as harnessFailed with a note), since there is
+// no worker/escalation split on that path.
+type outcome string
+
+const (
+	outcomeWorkerOK           outcome = "worker_ok"           // worker (routed) or guide (direct) succeeded, no escalation
+	outcomeEscalationOK       outcome = "escalation_ok"       // worker failed, escalation recovered it
+	outcomeEscalationDeclined outcome = "escalation_declined" // worker failed, escalation offered but declined
+	outcomeEscalationFailed   outcome = "escalation_failed"   // worker failed, escalation taken but also failed
+	outcomeGuideCallFailed    outcome = "guide_call_failed"   // direct path's single guide call itself failed (network, key, quota)
+	outcomeHarnessError       outcome = "harness_error"       // setup/read/write error, not a statement about the tool at all
+)
+
 // benchResult is one path's (routed or direct) outcome for one task.
 type benchResult struct {
 	Task      string
 	Path      string // "routed" | "direct"
 	Passed    bool
+	Outcome   outcome
 	FailNote  string
 	InTokens  int
 	OutTokens int
 	CostUSD   float64
 	Latency   time.Duration
+
+	// GuideModel and WorkerModel record exactly which models produced this
+	// result, so results from different runs are never compared as if they
+	// used the same models. WorkerModel is empty for the direct path, which
+	// has no worker.
+	GuideModel  string
+	WorkerModel string
+
+	// Escalation cost/token contribution, broken out of the totals above so
+	// "worker did it" and "guide had to do it" are never averaged together
+	// silently. Zero when no escalation was offered.
+	EscalationOffered   bool
+	EscalationTaken     bool
+	EscalationInTokens  int
+	EscalationOutTokens int
+	EscalationCostUSD   float64
 }
+
+// escalation policies for unattended runs. "interactive" preserves the
+// historical terminal-prompt behaviour and must not be used in an
+// unattended/background run - it will block on stdin exactly as the old
+// wrap-error-context run did, which is the bug this flag exists to fix.
+const (
+	escalatePolicyAutoYes      = "auto-yes"
+	escalatePolicyAutoNo       = "auto-no"
+	escalatePolicyInteractive  = "interactive"
+)
 
 func cmdBenchCompare(args []string) {
 	fs := flag.NewFlagSet("bench-compare", flag.ExitOnError)
 	out := fs.String("out", "", "write results to a CSV or JSON file (by extension)")
 	limit := fs.Int("n", 0, "run only the first N tasks (0 = all)")
 	only := fs.String("only", "", "run only the named task (comma-separated for several)")
+	escalate := fs.String("escalate", escalatePolicyAutoNo,
+		"escalation policy when the worker fails: auto-yes | auto-no | interactive")
+	guideName := fs.String("guide", "", "provider name to use as guide (default: highest-weight enabled provider)")
+	workerModel := fs.String("worker-model", "", "local Ollama model to use as the routed-path worker (default: configured worker_model)")
 	fs.Parse(args)
+
+	switch *escalate {
+	case escalatePolicyAutoYes, escalatePolicyAutoNo, escalatePolicyInteractive:
+	default:
+		fmt.Printf("!  -escalate must be one of: %s, %s, %s\n",
+			escalatePolicyAutoYes, escalatePolicyAutoNo, escalatePolicyInteractive)
+		os.Exit(2)
+	}
 
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -226,6 +294,54 @@ func cmdBenchCompare(args []string) {
 		fmt.Println("bench-compare needs a configured guide provider - both paths call the guide.")
 		fmt.Println("Set one first:  superman providers key <name> <KEY>")
 		os.Exit(1)
+	}
+
+	if *guideName != "" {
+		found := false
+		for _, p := range cfg.Providers {
+			if p.Name == *guideName {
+				found = true
+				if strings.TrimSpace(p.APIKey) == "" || !p.Enabled {
+					fmt.Printf("!  provider %q has no key set or is disabled - set one first:\n", *guideName)
+					fmt.Printf("     superman providers key %s <KEY>\n", *guideName)
+					os.Exit(1)
+				}
+			}
+		}
+		if !found {
+			fmt.Printf("!  no provider named %q. See:  superman providers\n", *guideName)
+			os.Exit(1)
+		}
+		// Force this provider to be tried first by giving every other
+		// provider a lower weight than it, in this run's in-memory copy
+		// only - never persisted to superman.json.
+		var maxOther int
+		for _, p := range cfg.Providers {
+			if p.Name != *guideName && p.Weight > maxOther {
+				maxOther = p.Weight
+			}
+		}
+		for i := range cfg.Providers {
+			if cfg.Providers[i].Name == *guideName {
+				cfg.Providers[i].Weight = maxOther + 1
+			}
+		}
+	}
+	if *workerModel != "" {
+		cfg.WorkerModel = *workerModel
+		cfg.WorkerProvider = "" // an explicit worker-model override means local
+		cfg.Workers = nil       // clear any competing-worker roster so the override actually takes effect
+	}
+	cfg.AutoEscalate = *escalate == escalatePolicyAutoYes
+	if *escalate == escalatePolicyInteractive {
+		fmt.Println("WARNING: -escalate interactive will block on a terminal prompt if the")
+		fmt.Println("worker fails. Do not use this in an unattended/background run.")
+	}
+
+	guideUsed := guideModelName(cfg)
+	workerUsed := cfg.WorkerModel
+	if cfg.WorkerProvider != "" {
+		workerUsed = cfg.WorkerProvider + " API"
 	}
 
 	tasks := benchTasks()
@@ -254,6 +370,7 @@ func cmdBenchCompare(args []string) {
 	}
 
 	fmt.Printf("bench-compare: %d task(s), routed vs direct\n", len(tasks))
+	fmt.Printf("guide: %s   worker: %s   escalation: %s\n", guideUsed, workerUsed, *escalate)
 	fmt.Println(strings.Repeat("-", 70))
 
 	var results []benchResult
@@ -262,11 +379,13 @@ func cmdBenchCompare(args []string) {
 
 		fmt.Print("  routed... ")
 		rr := runRouted(cfg, task)
+		rr.GuideModel, rr.WorkerModel = guideUsed, workerUsed
 		fmt.Println(passFail(rr))
 		results = append(results, rr)
 
 		fmt.Print("  direct... ")
 		dr := runDirect(cfg, task)
+		dr.GuideModel, dr.WorkerModel = guideUsed, ""
 		fmt.Println(passFail(dr))
 		results = append(results, dr)
 	}
@@ -283,12 +402,21 @@ func cmdBenchCompare(args []string) {
 }
 
 func passFail(r benchResult) string {
+	verdict := "FAIL"
 	if r.Passed {
-		return fmt.Sprintf("PASS  %d in / %d out tok  $%.4f  %.1fs",
-			r.InTokens, r.OutTokens, r.CostUSD, r.Latency.Seconds())
+		verdict = "PASS"
 	}
-	return fmt.Sprintf("FAIL (%s)  %d in / %d out tok  $%.4f  %.1fs",
-		trunc(r.FailNote, 60), r.InTokens, r.OutTokens, r.CostUSD, r.Latency.Seconds())
+	esc := ""
+	if r.EscalationOffered {
+		esc = fmt.Sprintf("  [escalation: %s, +%d/%d tok, +$%.4f]",
+			r.Outcome, r.EscalationInTokens, r.EscalationOutTokens, r.EscalationCostUSD)
+	}
+	if r.Passed {
+		return fmt.Sprintf("%s (%s)  %d in / %d out tok  $%.4f  %.1fs%s",
+			verdict, r.Outcome, r.InTokens, r.OutTokens, r.CostUSD, r.Latency.Seconds(), esc)
+	}
+	return fmt.Sprintf("%s (%s: %s)  %d in / %d out tok  $%.4f  %.1fs%s",
+		verdict, r.Outcome, trunc(r.FailNote, 60), r.InTokens, r.OutTokens, r.CostUSD, r.Latency.Seconds(), esc)
 }
 
 // freshSampleRepo materialises sampleRepoFiles() into a new temp directory
@@ -317,13 +445,56 @@ func freshSampleRepo(bt benchTask) (string, error) {
 	return dir, nil
 }
 
+// escalationSummary folds a task's Escalations into the totals a benchResult
+// carries, and reports whether any escalation was taken - the caller uses
+// that to pick between outcomeEscalationOK/outcomeEscalationFailed instead
+// of the plain outcomeWorkerOK it would otherwise default to.
+func escalationSummary(t *Task) (offered, taken, anyFailed bool, inTok, outTok int, cost float64) {
+	for _, e := range t.Escalations {
+		offered = offered || e.Offered
+		if e.Taken {
+			taken = true
+			inTok += e.InTokens
+			outTok += e.OutTokens
+			cost += e.CostUSD
+			if !e.Succeeded {
+				anyFailed = true
+			}
+		}
+	}
+	return
+}
+
+// classifyRouted picks the outcome category for a finished (or failed)
+// routed run, given whether the pipeline's own pass/fail check passed and
+// what the escalation log shows. No escalation offered means the worker
+// alone determined the result, pass or fail - that is never an escalation
+// outcome, so it is reported as outcomeWorkerOK either way; Passed on the
+// result is what actually distinguishes success from failure in that case.
+func classifyRouted(passed bool, offered, taken, anyFailed bool) outcome {
+	switch {
+	case !offered:
+		return outcomeWorkerOK
+	case !taken:
+		return outcomeEscalationDeclined
+	case anyFailed || !passed:
+		// Escalation was taken; it either failed outright, or it reported
+		// success but the overall task still failed verify (e.g. build/test
+		// broke on content the guide produced). Either way this is not a
+		// clean recovery.
+		return outcomeEscalationFailed
+	default:
+		return outcomeEscalationOK
+	}
+}
+
 // runRouted drives the task through the real production pipeline: guide
 // plans (one call), worker writes the edit, verify runs, guide checks the
 // diff (second call). This is exactly what `superman do` runs.
 func runRouted(cfg *Config, bt benchTask) benchResult {
 	root, err := freshSampleRepo(bt)
 	if err != nil {
-		return benchResult{Task: bt.Name, Path: "routed", FailNote: "setup: " + err.Error()}
+		return benchResult{Task: bt.Name, Path: "routed", Outcome: outcomeHarnessError, FailNote: "setup: " + err.Error()}
 	}
 	defer os.RemoveAll(root)
 
@@ -335,10 +506,14 @@ func runRouted(cfg *Config, bt benchTask) benchResult {
 	Run(&runCfg, t)
 
 	if t.State != StateReview {
+		offered, taken, anyFailed, einTok, eoutTok, ecost := escalationSummary(t)
 		return benchResult{
 			Task: bt.Name, Path: "routed", Latency: time.Since(start),
 			InTokens: t.GuideIn, OutTokens: t.GuideOut, CostUSD: t.CostUSD,
+			Outcome:  classifyRouted(false, offered, taken, anyFailed),
 			FailNote: "did not reach review: " + string(t.State) + " " + t.Error,
+			EscalationOffered: offered, EscalationTaken: taken,
+			EscalationInTokens: einTok, EscalationOutTokens: eoutTok, EscalationCostUSD: ecost,
 		}
 	}
 
@@ -350,10 +525,14 @@ func runRouted(cfg *Config, bt benchTask) benchResult {
 	ApplyAndCheck(&runCfg, t, steps)
 
 	passed, note := verifyBenchOutcome(root, bt, t.State == StateDone)
+	offered, taken, anyFailed, einTok, eoutTok, ecost := escalationSummary(t)
 	return benchResult{
 		Task: bt.Name, Path: "routed", Passed: passed, FailNote: note,
+		Outcome:  classifyRouted(passed, offered, taken, anyFailed),
 		InTokens: t.GuideIn, OutTokens: t.GuideOut, CostUSD: t.CostUSD,
 		Latency: time.Since(start),
+		EscalationOffered: offered, EscalationTaken: taken,
+		EscalationInTokens: einTok, EscalationOutTokens: eoutTok, EscalationCostUSD: ecost,
 	}
 }
 
@@ -371,7 +550,7 @@ commentary before or after.`
 func runDirect(cfg *Config, bt benchTask) benchResult {
 	root, err := freshSampleRepo(bt)
 	if err != nil {
-		return benchResult{Task: bt.Name, Path: "direct", FailNote: "setup: " + err.Error()}
+		return benchResult{Task: bt.Name, Path: "direct", Outcome: outcomeHarnessError, FailNote: "setup: " + err.Error()}
 	}
 	defer os.RemoveAll(root)
 
@@ -381,7 +560,7 @@ func runDirect(cfg *Config, bt benchTask) benchResult {
 	if bt.Action != "create" {
 		before, err = ReadFileRel(root, bt.File)
 		if err != nil {
-			return benchResult{Task: bt.Name, Path: "direct", FailNote: "read: " + err.Error()}
+			return benchResult{Task: bt.Name, Path: "direct", Outcome: outcomeHarnessError, FailNote: "read: " + err.Error()}
 		}
 	}
 
@@ -405,6 +584,7 @@ func runDirect(cfg *Config, bt benchTask) benchResult {
 		return benchResult{
 			Task: bt.Name, Path: "direct", Latency: time.Since(start),
 			InTokens: usage.In, OutTokens: usage.Out, CostUSD: cost,
+			Outcome:  outcomeGuideCallFailed,
 			FailNote: "guide call: " + err.Error(),
 		}
 	}
@@ -414,6 +594,7 @@ func runDirect(cfg *Config, bt benchTask) benchResult {
 		return benchResult{
 			Task: bt.Name, Path: "direct", Latency: time.Since(start),
 			InTokens: usage.In, OutTokens: usage.Out, CostUSD: cost,
+			Outcome:  outcomeHarnessError,
 			FailNote: "write: " + err.Error(),
 		}
 	}
@@ -421,6 +602,7 @@ func runDirect(cfg *Config, bt benchTask) benchResult {
 	passed, note := verifyBenchOutcome(root, bt, true)
 	return benchResult{
 		Task: bt.Name, Path: "direct", Passed: passed, FailNote: note,
+		Outcome:  outcomeWorkerOK,
 		InTokens: usage.In, OutTokens: usage.Out, CostUSD: cost,
 		Latency: time.Since(start),
 	}
@@ -505,8 +687,8 @@ func printBenchTable(results []benchResult) {
 	fmt.Println("\n" + strings.Repeat("=", 78))
 	fmt.Println("RESULTS - per task")
 	fmt.Println(strings.Repeat("=", 78))
-	fmt.Printf("%-24s %-8s %-6s %8s %8s %10s %8s\n",
-		"TASK", "PATH", "PASS", "IN TOK", "OUT TOK", "COST", "LATENCY")
+	fmt.Printf("%-22s %-7s %-6s %-18s %7s %7s %9s %7s\n",
+		"TASK", "PATH", "PASS", "OUTCOME", "IN TOK", "OUT TOK", "COST", "LATENCY")
 	fmt.Println(strings.Repeat("-", 78))
 
 	var taskOrder []string
@@ -527,9 +709,13 @@ func printBenchTable(results []benchResult) {
 			if r.Passed {
 				mark = "PASS"
 			}
-			fmt.Printf("%-24s %-8s %-6s %8d %8d %10s %8s\n",
-				name, path, mark, r.InTokens, r.OutTokens,
+			fmt.Printf("%-22s %-7s %-6s %-18s %7d %7d %9s %7s\n",
+				name, path, mark, r.Outcome, r.InTokens, r.OutTokens,
 				fmt.Sprintf("$%.4f", r.CostUSD), fmt.Sprintf("%.1fs", r.Latency.Seconds()))
+			if r.EscalationOffered {
+				fmt.Printf("  %-52s escalation +%d/+%d tok  +$%.4f\n",
+					"", r.EscalationInTokens, r.EscalationOutTokens, r.EscalationCostUSD)
+			}
 		}
 	}
 
@@ -543,6 +729,19 @@ func printBenchTable(results []benchResult) {
 		fmt.Printf("%-8s %6d/%-3d %10d %10d %12s %12s\n",
 			path, a.passed, a.total, a.inTok, a.outTok,
 			fmt.Sprintf("$%.4f", a.costUSD), fmt.Sprintf("%.1fs", a.latency.Seconds()))
+	}
+
+	fmt.Println("\nOUTCOME BREAKDOWN (routed path)")
+	outcomeCounts := map[outcome]int{}
+	for _, r := range results {
+		if r.Path == "routed" {
+			outcomeCounts[r.Outcome]++
+		}
+	}
+	for _, o := range []outcome{outcomeWorkerOK, outcomeEscalationOK, outcomeEscalationDeclined, outcomeEscalationFailed, outcomeHarnessError} {
+		if n := outcomeCounts[o]; n > 0 {
+			fmt.Printf("  %-20s %d\n", o, n)
+		}
 	}
 
 	r, d := byPath["routed"], byPath["direct"]
@@ -575,19 +774,32 @@ func writeBenchOut(path string, results []benchResult) error {
 		enc := json.NewEncoder(f)
 		enc.SetIndent("", "  ")
 		type row struct {
-			Task       string  `json:"task"`
-			Path       string  `json:"path"`
-			Passed     bool    `json:"passed"`
-			FailNote   string  `json:"fail_note,omitempty"`
-			InTokens   int     `json:"in_tokens"`
-			OutTokens  int     `json:"out_tokens"`
-			CostUSD    float64 `json:"cost_usd"`
-			LatencySec float64 `json:"latency_sec"`
+			Task                string  `json:"task"`
+			Path                string  `json:"path"`
+			Passed              bool    `json:"passed"`
+			Outcome             string  `json:"outcome"`
+			FailNote            string  `json:"fail_note,omitempty"`
+			InTokens            int     `json:"in_tokens"`
+			OutTokens           int     `json:"out_tokens"`
+			CostUSD             float64 `json:"cost_usd"`
+			LatencySec          float64 `json:"latency_sec"`
+			GuideModel          string  `json:"guide_model"`
+			WorkerModel         string  `json:"worker_model,omitempty"`
+			EscalationOffered   bool    `json:"escalation_offered"`
+			EscalationTaken     bool    `json:"escalation_taken"`
+			EscalationInTokens  int     `json:"escalation_in_tokens,omitempty"`
+			EscalationOutTokens int     `json:"escalation_out_tokens,omitempty"`
+			EscalationCostUSD   float64 `json:"escalation_cost_usd,omitempty"`
 		}
 		var rows []row
 		for _, r := range results {
-			rows = append(rows, row{r.Task, r.Path, r.Passed, r.FailNote,
-				r.InTokens, r.OutTokens, r.CostUSD, r.Latency.Seconds()})
+			rows = append(rows, row{
+				r.Task, r.Path, r.Passed, string(r.Outcome), r.FailNote,
+				r.InTokens, r.OutTokens, r.CostUSD, r.Latency.Seconds(),
+				r.GuideModel, r.WorkerModel,
+				r.EscalationOffered, r.EscalationTaken,
+				r.EscalationInTokens, r.EscalationOutTokens, r.EscalationCostUSD,
+			})
 		}
 		return enc.Encode(rows)
 
@@ -599,12 +811,20 @@ func writeBenchOut(path string, results []benchResult) error {
 		defer f.Close()
 		w := csv.NewWriter(f)
 		defer w.Flush()
-		w.Write([]string{"task", "path", "passed", "fail_note", "in_tokens", "out_tokens", "cost_usd", "latency_sec"})
+		w.Write([]string{"task", "path", "passed", "outcome", "fail_note",
+			"in_tokens", "out_tokens", "cost_usd", "latency_sec",
+			"guide_model", "worker_model",
+			"escalation_offered", "escalation_taken",
+			"escalation_in_tokens", "escalation_out_tokens", "escalation_cost_usd"})
 		for _, r := range results {
 			w.Write([]string{
-				r.Task, r.Path, strconv.FormatBool(r.Passed), r.FailNote,
+				r.Task, r.Path, strconv.FormatBool(r.Passed), string(r.Outcome), r.FailNote,
 				strconv.Itoa(r.InTokens), strconv.Itoa(r.OutTokens),
 				fmt.Sprintf("%.6f", r.CostUSD), fmt.Sprintf("%.2f", r.Latency.Seconds()),
+				r.GuideModel, r.WorkerModel,
+				strconv.FormatBool(r.EscalationOffered), strconv.FormatBool(r.EscalationTaken),
+				strconv.Itoa(r.EscalationInTokens), strconv.Itoa(r.EscalationOutTokens),
+				fmt.Sprintf("%.6f", r.EscalationCostUSD),
 			})
 		}
 		return w.Error()

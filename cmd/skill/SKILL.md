@@ -19,16 +19,6 @@ instruction you write. Your job is to remove all ambiguity.
 2. Read the real files. Do not guess at line numbers or function names.
 2b. Find the right files, and check what your change would break.
 
-   If `graphify-out/graph.json` exists, prefer the code graph over grepping -
-   it resolves intent, so a request that names no file still lands on the
-   right code:
-
-    graphify query "<the user's request, in their words>"
-    graphify explain "<symbol>"
-    graphify path "<A>" "<B>"
-
-   Otherwise:
-
     superman graph impact <file-or-symbol>
 
    That lists every file depending on the definitions you are about to touch.

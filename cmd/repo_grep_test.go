@@ -114,17 +114,45 @@ func TestGrepScored_RelativeCutoffDropsWeakMatches(t *testing.T) {
 	}
 }
 
-func TestGrepScored_SingleWeakOccurrenceWithNoFilenameMatchIsDropped(t *testing.T) {
-	// Documents the real floor of the ranking function: a term that appears
-	// exactly once, in content only, with no filename signal, does not
-	// clear the score-2 floor even when it is the rarest possible term.
+func TestGrepScored_SingleOccurrenceWithNoFilenameMatchStillSurfacesAsSoleCandidate(t *testing.T) {
+	// The relative-cutoff floor exists to filter noise when several
+	// documents score - with only one candidate document there is nothing
+	// to filter against, so a rare term's only real occurrence must still
+	// surface rather than being discarded outright. A guide asked about a
+	// symbol that appears exactly once in the whole project should still be
+	// shown that file, not nothing.
+	//
+	// Four files (not two) so "verify_access_token"'s document frequency
+	// (1/4 = 0.25) lands in the rare/informative weight tier (<=0.3) rather
+	// than the weaker 0.4 tier a smaller corpus would give it - a single
+	// occurrence needs that stronger weight to round to a nonzero score at
+	// all, since int(0.4*1 + 0.5) still rounds down to 0.
+	rm := writeRepoFiles(t, map[string]string{
+		"auth/security.py": "def verify_access_token(token):\n    return jwt.decode(token)\n",
+		"unrelated/a.py":   "def foo(): pass\n",
+		"unrelated/b.py":   "def bar(): pass\n",
+		"unrelated/c.py":   "def baz(): pass\n",
+	})
+	hits := rm.GrepScored([]string{"verify_access_token"}, 5)
+	if len(hits) != 1 || hits[0].Path != "auth/security.py" {
+		t.Errorf("expected the sole matching file to surface, got %+v", hits)
+	}
+}
+
+// TestGrepScored_WeakSingleOccurrenceStillDroppedEvenAsSoleCandidate documents
+// the floor that remains even after the sole-candidate bypass: a term whose
+// document frequency lands it in the weaker 0.4 weight tier, matched only
+// once, rounds to a zero contribution and is filtered as noise - being the
+// only candidate does not rescue a signal too weak to be one in the first
+// place. This is the boundary the fix does NOT cross.
+func TestGrepScored_WeakSingleOccurrenceStillDroppedEvenAsSoleCandidate(t *testing.T) {
 	rm := writeRepoFiles(t, map[string]string{
 		"auth/security.py":  "def verify_access_token(token):\n    return jwt.decode(token)\n",
 		"unrelated/math.py": "def add(a, b):\n    return a + b\n",
 	})
 	hits := rm.GrepScored([]string{"verify_access_token"}, 5)
 	if len(hits) != 0 {
-		t.Errorf("expected a single occurrence with no filename match to be dropped, got %+v", hits)
+		t.Errorf("expected a weight-0.4 single occurrence to still round to zero and be dropped, got %+v", hits)
 	}
 }
 

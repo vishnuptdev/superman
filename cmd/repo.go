@@ -21,7 +21,7 @@ var skipDirs = map[string]bool{
 	// Tool output directories. Indexing a graph of your code as if it were
 	// your code produces nonsense candidates - a cache file is not a source
 	// file, however much JSON it contains.
-	"graphify-out": true, ".graphify": true, "coverage": true, ".pytest_cache": true,
+	"coverage": true, ".pytest_cache": true,
 	".mypy_cache": true, ".ruff_cache": true, "htmlcov": true, ".tox": true,
 }
 
@@ -172,7 +172,20 @@ func (rm *RepoMap) GrepScored(terms []string, max int) []Scored {
 			}
 		}
 		if score > 0 {
-			hits = append(hits, Scored{d.path, int(score)})
+			// Round rather than truncate: a weight of 1.0 on a single
+			// occurrence is a real, if modest, score (1) - int() truncation
+			// on fractional weights (0.4, 0.05) was losing that distinction
+			// before the cutoff below even runs. A near-useless term
+			// (weight 0.05) can still round to 0 in a document where it is
+			// the ONLY match - that document never contributed a real
+			// signal, so it is dropped here rather than counted as a
+			// candidate. Without this, several such zero-score "hits"
+			// inflate len(hits) past 1, which defeats the single-candidate
+			// cutoff bypass below even though none of them said anything.
+			rounded := int(score + 0.5)
+			if rounded > 0 {
+				hits = append(hits, Scored{d.path, rounded})
+			}
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
@@ -180,9 +193,13 @@ func (rm *RepoMap) GrepScored(terms []string, max int) []Scored {
 	if len(hits) == 0 {
 		return nil
 	}
-	// Relative cutoff: keep only what is close to the best match.
+	// Relative cutoff: keep only what is close to the best match. The floor
+	// exists to filter noise when several documents score - with only one
+	// candidate there is nothing to filter against, and a rare, correctly
+	// extracted term matching its only real occurrence should not be
+	// discarded just because that occurrence happened once.
 	cutoff := hits[0].Score / 3
-	if cutoff < 2 {
+	if cutoff < 2 && len(hits) > 1 {
 		cutoff = 2
 	}
 	var out []Scored

@@ -81,6 +81,11 @@ type Config struct {
 	LocalTries      int    `json:"local_tries"`       // attempts before offering escalation, 0 = 3
 	AutoEscalate    bool   `json:"auto_escalate"`     // true = never ask, just escalate
 	KeepAlive       string `json:"keep_alive"`        // e.g. "30m", or "-1" for forever
+
+	// RepoMapTokenBudget caps the size of the ranked symbol map planWithGuide
+	// sends instead of file outlines/bodies. 0 = 1000 (the default aider also
+	// uses for its own repo map).
+	RepoMapTokenBudget int `json:"repo_map_token_budget"`
 }
 
 func DefaultConfig() Config {
@@ -147,16 +152,17 @@ func DefaultConfig() Config {
 			{Name: "mistral", BaseURL: "https://api.mistral.ai/v1",
 				APIKey: "", Model: "mistral-large-latest", Enabled: false, Weight: 40},
 		},
-		OllamaURL:        "http://localhost:11434",
-		WorkerModel:      "qwen2.5-coder:7b",
-		FastModel:        "qwen2.5-coder:3b",
-		MaxLocalRetries:  3,
-		NumBatch:         2048,
-		MaxOutputTokens:  1500,
-		TimeoutMinutes:   4,
-		LocalTries:       3,
-		AutoEscalate:     false,
-		MonthlyBudgetUSD: 5.0,
+		OllamaURL:          "http://localhost:11434",
+		WorkerModel:        "qwen2.5-coder:7b",
+		FastModel:          "qwen2.5-coder:3b",
+		MaxLocalRetries:    3,
+		NumBatch:           2048,
+		MaxOutputTokens:    1500,
+		TimeoutMinutes:     4,
+		LocalTries:         3,
+		AutoEscalate:       false,
+		MonthlyBudgetUSD:   5.0,
+		RepoMapTokenBudget: 1000,
 		// Unload as soon as a call finishes.
 		//
 		// A long keep_alive is faster on paper and awful in practice on a
@@ -197,6 +203,9 @@ func LoadConfig() (*Config, error) {
 	if c.MaxLocalRetries == 0 {
 		c.MaxLocalRetries = 3
 	}
+	if c.RepoMapTokenBudget == 0 {
+		c.RepoMapTokenBudget = 1000
+	}
 	return &c, nil
 }
 
@@ -213,11 +222,30 @@ type chatMsg struct {
 }
 
 type chatReq struct {
-	Model       string    `json:"model"`
-	Messages    []chatMsg `json:"messages"`
-	MaxTokens   int       `json:"max_tokens,omitempty"`
-	Temperature float64   `json:"temperature"`
-	Stream      bool      `json:"stream"`
+	Model     string    `json:"model"`
+	Messages  []chatMsg `json:"messages"`
+	MaxTokens int       `json:"max_tokens,omitempty"`
+	// Temperature is a pointer so it can be omitted entirely: some models
+	// (e.g. Anthropic's claude-opus-5) reject the field outright rather than
+	// ignoring it, returning a 400 on every call. nil means "let the
+	// provider use its default" instead of forcing 0.1.
+	Temperature *float64 `json:"temperature,omitempty"`
+	Stream      bool     `json:"stream"`
+}
+
+// defaultTemperature is what every other provider gets: deterministic
+// enough for instructions/edits, not so low the model gets repetitive.
+var defaultTemperature = 0.1
+
+// temperatureFor decides whether to send a temperature field at all.
+// Anthropic's API rejects it outright for some models (e.g. claude-opus-5:
+// "temperature is deprecated for this model") rather than ignoring it, so
+// omitting the field is the only way to reach those models at all.
+func temperatureFor(baseURL string) *float64 {
+	if strings.Contains(baseURL, "anthropic.com") {
+		return nil
+	}
+	return &defaultTemperature
 }
 
 // ProgressFn is called as tokens arrive. Nil means no streaming.
@@ -303,6 +331,48 @@ func AskGuide(c *Config, system, user string, maxTokens int) (string, Usage, err
 		tried, lastErr)
 }
 
+// AskGuideJSON calls AskGuide and guarantees the result is either a
+// parseable JSON object or an error - never prose the caller has to guess
+// at. Some guide models ignore a "reply with JSON only" instruction and
+// answer in prose instead (observed on Anthropic's claude-opus-5, but this
+// is not provider-specific - any model can do it), which extractJSON alone
+// cannot recover when there is no JSON object anywhere in the reply. One
+// corrective retry, appending the exact text that failed and telling the
+// model plainly what was wrong, mirrors how the worker retry loop in
+// workOnFile already recovers from a small model ignoring its format - the
+// same fix works regardless of which provider sent the bad reply.
+//
+// Returned Usage is the SUM across both the original call and the retry (if
+// one happened), so callers that record usage still see the true cost of
+// getting a usable answer.
+func AskGuideJSON(c *Config, system, user string, maxTokens int) (string, Usage, error) {
+	out, usage, err := AskGuide(c, system, user, maxTokens)
+	if err != nil {
+		return "", usage, err
+	}
+	if json.Valid([]byte(extractJSON(out))) {
+		return extractJSON(out), usage, nil
+	}
+
+	retryUser := user + "\n\nYour previous reply was not valid JSON. It said:\n" +
+		trunc(out, 400) + "\n\nReply again with ONLY the JSON object described above. " +
+		"No prose, no code fences, no explanation before or after it."
+	out2, usage2, err := AskGuide(c, system, retryUser, maxTokens)
+	usage.In += usage2.In
+	usage.Out += usage2.Out
+	if usage2.Provider != "" {
+		usage.Provider = usage2.Provider
+	}
+	if err != nil {
+		return "", usage, err
+	}
+	extracted := extractJSON(out2)
+	if !json.Valid([]byte(extracted)) {
+		return "", usage, fmt.Errorf("guide returned unparseable JSON, even after a retry: %s", trunc(out2, 200))
+	}
+	return extracted, usage, nil
+}
+
 // askOnce makes a single call. The bool reports whether a retry is worthwhile.
 func askOnce(p Provider, system, user string, maxTokens int) (string, Usage, error, bool) {
 	body, _ := json.Marshal(chatReq{
@@ -312,7 +382,7 @@ func askOnce(p Provider, system, user string, maxTokens int) (string, Usage, err
 			{Role: "user", Content: user},
 		},
 		MaxTokens:   maxTokens,
-		Temperature: 0.1,
+		Temperature: temperatureFor(p.BaseURL),
 	})
 
 	req, err := http.NewRequest("POST",
@@ -574,7 +644,7 @@ func streamChat(url, key, model, system, user string, maxOut int,
 			{Role: "user", Content: user},
 		},
 		MaxTokens:   maxOut,
-		Temperature: 0.1,
+		Temperature: temperatureFor(url),
 		Stream:      true,
 	})
 
@@ -675,7 +745,7 @@ func askWorkerOpenAI(c *Config, model, system, user string, maxOut int) (string,
 			{Role: "user", Content: user},
 		},
 		MaxTokens:   maxOut,
-		Temperature: 0.1,
+		Temperature: temperatureFor(workerURL(c)),
 	})
 
 	base := workerURL(c)

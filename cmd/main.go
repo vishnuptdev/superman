@@ -40,8 +40,6 @@ func main() {
 		cmdProviders(os.Args[2:])
 	case "plan":
 		cmdPlan(os.Args[2:])
-	case "graphify":
-		cmdGraphify(os.Args[2:])
 	case "graph":
 		cmdGraph(os.Args[2:])
 	case "init":
@@ -138,10 +136,8 @@ ALWAYS AVAILABLE
   superman undo --all             Back to before superman ever touched it
   superman analyse <file>         A spec, deck or requirements doc vs your
                                   project: gaps, effort, what will not work
-  superman graphify install        One-time: install the Graphify indexer
-  superman graphify build          Index this project (finds files from a
+  superman graph build            Index this project (finds files from a
                                   description alone - no path needed)
-  superman graph build            Built-in index (fallback, no install)
   superman graph impact <f|sym>   What breaks if I change this?
   superman about                  What this is, and who built it
   superman check                  Is everything connected
@@ -1311,25 +1307,6 @@ func cmdInit(args []string) {
 	}
 
 	fmt.Println("installed:", path)
-
-	// Offer the indexer here rather than making it a separate thing to learn.
-	fmt.Println()
-	if !GraphifyInstalled() {
-		fmt.Println("The code indexer is not installed. It lets superman find the right")
-		fmt.Println("files from a description alone, with no file path:")
-		fmt.Println("    superman graphify install")
-	} else if !HasGraphify(root) {
-		fmt.Println("indexing this project...")
-		if err := EnsureGraphifyIndex(root, true); err != nil {
-			fmt.Println("  indexing failed:", err)
-			fmt.Println("  try manually:  superman graphify build")
-		} else {
-			fmt.Println("  done - superman can now find files from a description alone")
-		}
-	} else {
-		fmt.Println("code index: present")
-	}
-
 	fmt.Println()
 	fmt.Println("In VS Code, ask Claude Code normally:")
 	fmt.Println()
@@ -1431,169 +1408,3 @@ func cmdGraph(args []string) {
 	os.Exit(1)
 }
 
-// cmdGraphify wires up the Graphify index.
-//
-// Graphify is an external tool and superman never requires it - but when it is
-// present it is a much better index than the built-in one, so make it easy to
-// set up rather than something you have to know about.
-func cmdGraphify(args []string) {
-	fs := flag.NewFlagSet("graphify", flag.ExitOnError)
-	project := fs.String("project", ".", "project folder")
-	fs.Parse(args)
-	root, _ := filepath.Abs(*project)
-	rest := fs.Args()
-
-	if action := firstArg(rest); action == "install" {
-		installGraphify()
-		return
-	}
-
-	if !GraphifyInstalled() {
-		fmt.Println("graphify is not installed.")
-		fmt.Println()
-		fmt.Println("It builds a real AST knowledge graph of your project, which lets")
-		fmt.Println("superman find the right files from a description alone - no file path")
-		fmt.Println("needed. Install it once:")
-		fmt.Println()
-		fmt.Println("    superman graphify install")
-		fmt.Println()
-		fmt.Println("That installs it for you (needs Python, which you likely have).")
-		fmt.Println()
-		fmt.Println("Optional. Without it superman uses its own smaller index.")
-		return
-	}
-
-	action := "status"
-	if len(rest) > 0 {
-		action = rest[0]
-	}
-
-	switch action {
-	case "build", "update":
-		fmt.Println("indexing (local AST, no API calls)...")
-		start := time.Now()
-		if err := EnsureGraphifyIndex(root, action == "build"); err != nil {
-			fmt.Println("!", err)
-			os.Exit(1)
-		}
-		fmt.Printf("done in %.1fs\n", time.Since(start).Seconds())
-		fmt.Println("superman will now use it to find files from your description.")
-		fmt.Println("\nKeep it current automatically:  graphify hook install")
-		return
-
-	case "query":
-		if len(rest) < 2 {
-			fmt.Println(`ask what?  superman graphify query "how does auth work"`)
-			os.Exit(2)
-		}
-		if !HasGraphify(root) {
-			fmt.Println("not indexed yet. Run:  superman graphify build")
-			os.Exit(1)
-		}
-		q := strings.Join(rest[1:], " ")
-		hits, err := GraphifyQuery(root, q, 2000)
-		if err != nil {
-			fmt.Println("!", err)
-			os.Exit(1)
-		}
-		if len(hits) == 0 {
-			fmt.Println("nothing found. Try different words, or rebuild:  superman graphify build")
-			return
-		}
-		fmt.Printf("%d symbol(s) for %q:\n\n", len(hits), q)
-		for i, h := range hits {
-			if i >= 20 {
-				fmt.Printf("  ...and %d more\n", len(hits)-i)
-				break
-			}
-			fmt.Printf("  %-28s %s:%s\n", h.Symbol, h.File, h.Line)
-		}
-		return
-
-	case "status":
-		if HasGraphify(root) {
-			fmt.Println("graphify: installed and indexed")
-			fmt.Println("superman is using it to find files from your description.")
-			fmt.Println("\n  superman graphify update           refresh after changes")
-			fmt.Println(`  superman graphify query "..."      ask the graph directly`)
-		} else {
-			fmt.Println("graphify: installed, but this project is not indexed")
-			fmt.Println("\n  superman graphify build")
-		}
-		return
-	}
-
-	fmt.Printf("unknown option %q. Use: install | build | update | query | status\n", action)
-	os.Exit(1)
-}
-
-func firstArg(a []string) string {
-	if len(a) > 0 {
-		return a[0]
-	}
-	return ""
-}
-
-// installGraphify installs the Graphify CLI.
-//
-// It is a Python tool and superman is a Go binary, so it cannot be bundled -
-// but you should not have to know that, or learn uv, to get the benefit.
-func installGraphify() {
-	if GraphifyInstalled() {
-		fmt.Println("graphify is already installed.")
-		fmt.Println("Index this project with:  superman graphify build")
-		return
-	}
-
-	// uv is isolated and avoids the PATH problems plain pip causes, so prefer
-	// it. pipx next. Bare pip last, because it is the one that breaks.
-	type method struct {
-		name string
-		bin  string
-		args []string
-	}
-	methods := []method{
-		{"uv", "uv", []string{"tool", "install", "--upgrade", "graphifyy"}},
-		{"pipx", "pipx", []string{"install", "--force", "graphifyy"}},
-		{"pip", "pip", []string{"install", "--user", "--upgrade", "graphifyy"}},
-		{"pip3", "pip3", []string{"install", "--user", "--upgrade", "graphifyy"}},
-		{"python -m pip", "python", []string{"-m", "pip", "install", "--user", "--upgrade", "graphifyy"}},
-	}
-
-	for _, m := range methods {
-		if _, err := exec.LookPath(m.bin); err != nil {
-			continue
-		}
-		fmt.Printf("installing with %s...\n", m.name)
-		cmd := exec.Command(m.bin, m.args...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			fmt.Printf("  %s failed, trying another method\n", m.name)
-			continue
-		}
-		if GraphifyInstalled() {
-			bin, prefix, _ := graphifyCmd()
-			fmt.Println("\ninstalled.")
-			if len(prefix) > 0 {
-				// pip did not create the console script, or it is off PATH.
-				// The module works regardless, so use it and say nothing more
-				// about PATH - there is nothing for you to fix.
-				fmt.Printf("(running it as: %s %s)\n", filepath.Base(bin), strings.Join(prefix, " "))
-			}
-			fmt.Println("Now index this project:  superman graphify build")
-			return
-		}
-		fmt.Println("\ninstalled, but it cannot be run yet.")
-		fmt.Println("Open a NEW terminal and try:  superman graphify build")
-		return
-	}
-
-	fmt.Println("Could not find uv, pipx or pip to install with.")
-	fmt.Println()
-	fmt.Println("Install uv first (recommended - it avoids PATH problems):")
-	fmt.Println("    Windows:  winget install astral-sh.uv")
-	fmt.Println("    Mac/Linux: curl -LsSf https://astral.sh/uv/install.sh | sh")
-	fmt.Println()
-	fmt.Println("Then:  superman graphify install")
-}

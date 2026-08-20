@@ -58,6 +58,28 @@ func TestExtractJSON(t *testing.T) {
 			in:   `{"a":1`,
 			want: `{"a":1`,
 		},
+		{
+			// A guide that ignores "reply with JSON only" and answers with a
+			// code block still has a '{' in it (the function body) before any
+			// real JSON. Taking the first brace blindly extracts Go/JS code,
+			// not JSON - this is the exact shape of a real Anthropic
+			// claude-opus-5 response observed in practice.
+			name: "code block brace before real JSON is skipped in favour of the valid one",
+			in: "Here's what you need:\n\nfunc TestAdd(t *testing.T) {\n\tAdd(2, 3)\n}\n\n" +
+				`{"summary":"add TestAdd","steps":[{"file":"a_test.go","action":"modify","instruction":"add it","must_have":["TestAdd"]}]}`,
+			want: `{"summary":"add TestAdd","steps":[{"file":"a_test.go","action":"modify","instruction":"add it","must_have":["TestAdd"]}]}`,
+		},
+		{
+			// A code-block brace with no real JSON anywhere in the reply
+			// cannot be recovered by extraction - there is nothing valid to
+			// find. This documents that extractJSON returns its best-effort
+			// (first) candidate rather than silently producing something
+			// that looks plausible; the caller's json.Unmarshal is expected
+			// to fail on it, which is what triggers AskGuideJSON's retry.
+			name: "prose with only a non-JSON brace returns that as the best-effort candidate",
+			in:   "file: a_test.go\n     1: func TestAdd(t *testing.T) {\n     2:     Add(2, 3)\n     3: }",
+			want: "{\n     2:     Add(2, 3)\n     3: }",
+		},
 	}
 
 	for _, c := range cases {

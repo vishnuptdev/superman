@@ -7,14 +7,19 @@ package main
 // that MENTION a word; a call graph finds files that DEPEND on a definition.
 // Those are different sets, and the second one is the one that breaks.
 //
-// Deliberately regex-based rather than a real parser. A proper AST per
-// language would be more accurate, but it would mean a parser dependency for
-// every language, and this only has to be good enough to point the guide at
-// the right files - it never decides anything on its own.
+// Go files are parsed with go/ast (standard library, zero dependencies) for
+// accurate symbol extraction and real call-expression edges. Every other
+// language stays regex-based: a proper parser per language would mean a
+// parser dependency for each one, and the regex path only has to be good
+// enough to point the guide at the right files - it never decides anything
+// on its own.
 
 import (
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,6 +34,12 @@ type Symbol struct {
 	Kind string `json:"kind"` // func | class | const
 	File string `json:"file"`
 	Line int    `json:"line"`
+	// Def is the rendered definition line (signature, not body) - what the
+	// repo map shows the guide instead of the symbol name alone. Populated
+	// for both the go/ast path and the regex path; omitted from the graph's
+	// JSON persistence since Impact/ContextFor never needed it before and
+	// re-deriving it from File+Line on load is cheap when it is needed.
+	Def string `json:"-"`
 }
 
 // Graph is the persisted index.
@@ -108,18 +119,45 @@ func BuildGraph(root string, rm *RepoMap) (*Graph, error) {
 	}
 	var bodies []fileBody
 
-	// Pass 1: definitions.
+	// astUses accumulates go/ast call-expression edges keyed by (calling
+	// file, called name). It cannot be merged into g.Uses until pass 2,
+	// once the full cross-file `defined` set is known - a Go file calling
+	// fmt.Println or len() would otherwise register a false edge for a
+	// symbol nothing in the project actually defines.
+	type astUse struct{ file, name string }
+	var astUses []astUse
+
+	// Pass 1: definitions. Go files go through go/ast for accurate symbol
+	// extraction (real parsing, not pattern matching against source text);
+	// every other language keeps the regex path, which only has to be good
+	// enough to point at the right file, not parse it correctly.
 	for _, f := range rm.Files {
 		ext := strings.ToLower(filepath.Ext(f.Path))
-		pats := patternsFor(ext)
-		if pats == nil {
-			continue
-		}
 		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f.Path)))
 		if err != nil {
 			continue
 		}
 		lines := strings.Split(string(raw), "\n")
+
+		if ext == ".go" {
+			syms, uses, ok := astSymbolsAndUses(f.Path, raw)
+			if ok {
+				bodies = append(bodies, fileBody{f.Path, lines})
+				g.Symbols = append(g.Symbols, syms...)
+				for name := range uses {
+					astUses = append(astUses, astUse{f.Path, name})
+				}
+				continue
+			}
+			// Parse failure (rare - a file mid-edit, or invalid syntax):
+			// fall through to the regex path below rather than skip the
+			// file entirely.
+		}
+
+		pats := patternsFor(ext)
+		if pats == nil {
+			continue
+		}
 		bodies = append(bodies, fileBody{f.Path, lines})
 
 		for i, l := range lines {
@@ -130,7 +168,7 @@ func BuildGraph(root string, rm *RepoMap) (*Graph, error) {
 					if len(name) < 3 || strings.HasPrefix(name, "__") {
 						continue
 					}
-					g.Symbols = append(g.Symbols, Symbol{name, p.kind, f.Path, i + 1})
+					g.Symbols = append(g.Symbols, Symbol{name, p.kind, f.Path, i + 1, strings.TrimSpace(l)})
 					break
 				}
 			}
@@ -144,11 +182,17 @@ func BuildGraph(root string, rm *RepoMap) (*Graph, error) {
 	}
 
 	// Pass 2: usages. Only for symbols we actually found, so a common English
-	// word never becomes a false edge.
+	// word (or a stdlib/builtin call) never becomes a false edge.
 	defined := map[string]string{} // name -> defining file
 	for _, s := range g.Symbols {
 		if _, seen := defined[s.Name]; !seen {
 			defined[s.Name] = s.File
+		}
+	}
+
+	for _, u := range astUses {
+		if defFile, ok := defined[u.name]; ok && defFile != u.file {
+			g.Uses[u.name] = appendUnique(g.Uses[u.name], u.file)
 		}
 	}
 
@@ -177,6 +221,96 @@ func BuildGraph(root string, rm *RepoMap) (*Graph, error) {
 		return g.Symbols[i].Line < g.Symbols[j].Line
 	})
 	return g, nil
+}
+
+// astSymbolsAndUses parses one Go file and returns its top-level definitions
+// (functions, methods, types, and package-level const/var groups) plus the
+// set of names its code calls or references - a real parse instead of
+// pattern matching against source text, so a symbol embedded in a string or
+// comment can never be mistaken for a definition or a call.
+//
+// The returned uses set is unfiltered (it includes calls to stdlib and
+// builtin functions, since this function has no visibility into what the
+// rest of the project defines) - BuildGraph's pass 2 intersects it against
+// the full cross-file symbol table before turning any of it into a real
+// graph edge.
+//
+// The third return value is false on a parse failure (e.g. a file mid-edit
+// with invalid syntax), telling the caller to fall back to the regex path
+// rather than silently drop the file from the index.
+func astSymbolsAndUses(path string, src []byte) ([]Symbol, map[string]bool, bool) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, nil, false
+	}
+
+	lines := strings.Split(string(src), "\n")
+	lineOf := func(pos token.Pos) string {
+		p := fset.Position(pos)
+		if p.Line < 1 || p.Line > len(lines) {
+			return ""
+		}
+		return strings.TrimSpace(lines[p.Line-1])
+	}
+
+	var symbols []Symbol
+	defined := map[string]bool{}
+	addSymbol := func(name, kind string, pos token.Pos) {
+		if len(name) < 3 || name == "_" {
+			return // one/two-letter and blank names are noise, matching the regex path
+		}
+		line := fset.Position(pos).Line
+		symbols = append(symbols, Symbol{name, kind, path, line, lineOf(pos)})
+		defined[name] = true
+	}
+
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			addSymbol(d.Name.Name, "func", d.Pos())
+		case *ast.GenDecl:
+			switch d.Tok {
+			case token.TYPE:
+				for _, spec := range d.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok {
+						addSymbol(ts.Name.Name, "class", ts.Pos())
+					}
+				}
+			case token.CONST, token.VAR:
+				for _, spec := range d.Specs {
+					if vs, ok := spec.(*ast.ValueSpec); ok {
+						for _, n := range vs.Names {
+							addSymbol(n.Name, "const", vs.Pos())
+						}
+					}
+				}
+			}
+		}
+	}
+
+	uses := map[string]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		var name string
+		switch fn := call.Fun.(type) {
+		case *ast.Ident:
+			name = fn.Name
+		case *ast.SelectorExpr:
+			name = fn.Sel.Name
+		}
+		if name != "" && !defined[name] {
+			// Only record calls to symbols NOT defined in this same file -
+			// a definition is not a usage, matching BuildGraph's own rule.
+			uses[name] = true
+		}
+		return true
+	})
+
+	return symbols, uses, true
 }
 
 func usesSymbol(line, name string) bool {
